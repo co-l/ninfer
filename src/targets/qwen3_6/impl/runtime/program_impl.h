@@ -430,6 +430,19 @@ select_kv_pressure_actions(const KVAddressSpaceStore& addresses, LogicalKVPageSt
     }
 
     std::uint32_t device_remaining = requested_device_pages;
+    // A single Host demote action allocates one contiguous arena extent; under a
+    // fragmented Host tier a large run would be rejected even when free bytes exist.
+    // Split oversized runs into chunked actions so each allocation can land in an
+    // available free extent instead of requiring one contiguous extent per demote.
+    constexpr std::uint32_t kDemoteChunkPages = 256;
+    // Size chunks to the arena's largest currently-free extent so an allocation fits
+    // the fragmented free space as it is; the fixed cap is only an upper bound.
+    const std::uint32_t fragmentation_chunk_pages =
+        host_extents != nullptr
+            ? std::max<std::uint32_t>(1, host_extents->largest_free_pages(layout))
+            : kDemoteChunkPages;
+    const std::uint32_t kMaxDemoteChunkPages =
+        std::min(kDemoteChunkPages, fragmentation_chunk_pages);
     const auto select_device_runs  = [&](bool require_host) {
         std::uint32_t end = mapped;
         while (device_remaining != 0 && end != 0) {
@@ -450,7 +463,8 @@ select_kv_pressure_actions(const KVAddressSpaceStore& addresses, LogicalKVPageSt
             if (end == 0) { break; }
             std::uint32_t begin = end - 1U;
             while (begin != 0 && eligible(begin - 1U)) { --begin; }
-            const std::uint32_t count = std::min(device_remaining, end - begin);
+            const std::uint32_t count =
+                std::min({device_remaining, end - begin, kMaxDemoteChunkPages});
             qwen3_6::detail::PressureKVDecision action{
                  .begin_page = end - count,
                  .page_count = count,
@@ -1750,6 +1764,17 @@ std::optional<qwen3_6::detail::PressureDecision> ProgramImplCore::inspect_pressu
         initial_actions) {
         return std::nullopt;
     }
+    if (deficit.host.kv_bytes != 0) {
+        std::size_t dh = 0;
+        std::size_t dm = 0;
+        for (const auto& c : option.main_kv_changes) {
+            if (c.kind == PressureKVDecisionKind::DropHostDuplicate) { dh += c.page_count; }
+            if (c.kind == PressureKVDecisionKind::DemoteToHost) { dm += c.page_count; }
+        }
+        std::fprintf(stderr,
+                     "[PDROP] host=%zu main_dhd=%zu main_demote=%zu back_changes=%zu\n",
+                     deficit.host.kv_bytes, dh, dm, option.backend_kv_changes.size());
+    }
     option.id = identity == 0 ? 1 : identity;
     return option;
 }
@@ -2848,7 +2873,13 @@ void ProgramImplCore::publish_checkpoint_drop(SequenceState& sequence,
     } else if (is_masked_draft_backend(speculative_backend)) {
         sequence.dflash_context_frontier = retained->main_frontier;
     }
-    if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+    if (host_kv_extents) {
+        const std::size_t freed = host_kv_extents->release_unreferenced();
+        if (freed != 0) {
+            std::fprintf(stderr, "[ORPHAN] freed=%zu bytes occ=%zu\n", freed,
+                         static_cast<std::size_t>(host_kv_extents->arena_occupied_bytes()));
+        }
+    }
     refresh_state_views(sequence);
 }
 
@@ -3531,8 +3562,8 @@ std::optional<detail::PressureTargetProjection> ProgramImplCore::evaluate_pressu
             if (host_resident) {
                 released.host.kv_bytes = stride;
                 if (released_host_pages != nullptr) {
-                    released_host_pages->push_back(
-                        HostKVPageReplicaRelease{.pages = &pages, .page = item.page});
+                    released_host_pages->push_back(HostKVPageReplicaRelease{
+                        .pages = &pages, .page = item.page, .references = item.references});
                 }
             }
             projection.unique_object_delta.removed =
@@ -3945,13 +3976,37 @@ ProgramImplCore::revalidate_materialization(const AdmissionCandidate& plan,
     }
 
     const AdmissionCandidateImpl& details = *plan.impl_;
+    const bool trace_pressure = !details.pressure_options.empty() ||
+                                !details.shared_pressure_options.empty();
     if (details.blocked_host_allocation_bytes != 0) {
+        if (trace_pressure) {
+            std::fprintf(stderr, "[RV] HOST-BLOCKED bytes=%zu pvt=%zu shd=%zu\n",
+                         static_cast<std::size_t>(details.blocked_host_allocation_bytes),
+                         details.pressure_options.size(),
+                         details.shared_pressure_options.size());
+        }
         return runtime::PreflightStatus::StalePolicyState;
     }
     const std::optional<MaterializationSourceProtection> protection =
         materialization_source_protection(details);
-    if (!protection) { return runtime::PreflightStatus::StalePolicyState; }
-    if (!physical_peak_fits(details.demand.physical_peak_additional)) {
+    if (!protection) {
+        if (trace_pressure) { std::fprintf(stderr, "[RV] SOURCE-PROTECTION-FAIL\n"); }
+        return runtime::PreflightStatus::StalePolicyState;
+    }
+    if (!physical_peak_fits_trust_host_allocation(details.demand.physical_peak_additional)) {
+        if (trace_pressure) {
+            const detail::PhysicalResources occupied = physical_occupancy();
+            const detail::PhysicalResources limits   = admission_capacity();
+            const detail::PhysicalResources& peak = details.demand.physical_peak_additional;
+            std::fprintf(stderr,
+                         "[RV] PEAK-FAIL peak_main=%u occ_main=%u lim_main=%u peak_back=%u "
+                         "occ_back=%u lim_back=%u peak_state=%u occ_state=%u lim_state=%u\n",
+                         peak.device.main_kv_pages, occupied.device.main_kv_pages,
+                         limits.device.main_kv_pages, peak.device.backend_kv_pages,
+                         occupied.device.backend_kv_pages, limits.device.backend_kv_pages,
+                         peak.device.state_slots, occupied.device.state_slots,
+                         limits.device.state_slots);
+        }
         return runtime::PreflightStatus::StalePolicyState;
     }
     const std::size_t victim_count        = details.pressure_options.size();
@@ -4011,9 +4066,20 @@ ProgramImplCore::revalidate_materialization(const AdmissionCandidate& plan,
             matches = pressure_decision_valid(continuation_states[index],
                                               details.pressure_options[victim], &*protection);
         }
-        if (!matches) { return runtime::PreflightStatus::StalePolicyState; }
+        if (!matches) {
+            if (trace_pressure) {
+                std::fprintf(stderr, "[RV] PVT-DECISION-INVALID slot=%u gen=%llu evict=%d\n", index,
+                             static_cast<unsigned long long>(generation),
+                             details.pressure_options[victim].evicts_continuation ? 1 : 0);
+            }
+            return runtime::PreflightStatus::StalePolicyState;
+        }
         if (details.has_source && index == details.source_index &&
             generation == details.source_generation) {
+            if (trace_pressure) {
+                std::fprintf(stderr, "[RV] SOURCE-VICTIM slot=%u gen=%llu\n", index,
+                             static_cast<unsigned long long>(generation));
+            }
             return runtime::PreflightStatus::InvariantFailure;
         }
         for (std::size_t prior = 0; prior < victim; ++prior) {
@@ -4048,6 +4114,17 @@ ProgramImplCore::revalidate_materialization(const AdmissionCandidate& plan,
         if ((details.has_shared_source && index == details.shared_source_index &&
              generation == details.shared_source_generation) ||
             shared_prefix_states[index].active_references != 0 || !matches) {
+            if (trace_pressure) {
+                std::fprintf(stderr,
+                             "[RV] SHD-INVALID slot=%u gen=%llu src=%d activeref=%u match=%d\n",
+                             index, static_cast<unsigned long long>(generation),
+                             (details.has_shared_source && index == details.shared_source_index &&
+                              generation == details.shared_source_generation)
+                                 ? 1
+                                 : 0,
+                             shared_prefix_states[index].active_references,
+                             matches ? 1 : 0);
+            }
             return runtime::PreflightStatus::StalePolicyState;
         }
         for (std::size_t prior = 0; prior < victim; ++prior) {
@@ -4736,7 +4813,13 @@ void ProgramImplCore::prepare_consumed_source(MaterializationTransaction& transa
     } else if (is_masked_draft_backend(speculative_backend)) {
         source.dflash_context_frontier = details.reuse_base;
     }
-    if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+    if (host_kv_extents) {
+        const std::size_t freed = host_kv_extents->release_unreferenced();
+        if (freed != 0) {
+            std::fprintf(stderr, "[ORPHAN] freed=%zu bytes occ=%zu\n", freed,
+                         static_cast<std::size_t>(host_kv_extents->arena_occupied_bytes()));
+        }
+    }
     refresh_state_views(source);
 
     const detail::PhysicalResources after   = owner_exclusive_resources(source);
@@ -5702,8 +5785,21 @@ void ProgramImplCore::prepare_pressure_work(MaterializationTransaction::Pressure
             throw std::logic_error("pressure KV source backing was not prepared");
         }
         host_kv_extents->device_sources(*reserved, change.sources);
-        pages.physical_pool().copy_to_host(
-            change.sources, host_kv_extents->writable_view(*reserved), device.transfer_stream);
+        {
+            const std::size_t extent_count = host_kv_extents->extent_count(*reserved);
+            std::size_t base               = 0;
+            for (std::size_t extent_index = 0; extent_index < extent_count; ++extent_index) {
+                HostKVAllocationView view =
+                    host_kv_extents->writable_view_at(*reserved, extent_index);
+                const std::uint32_t extent_pages = view.page_count();
+                if (base + extent_pages > change.sources.size()) { std::terminate(); }
+                pages.physical_pool().copy_to_host(
+                    std::span<const DeviceKVPageHandle>(change.sources.data() + base,
+                                                        extent_pages),
+                    view, device.transfer_stream);
+                base += extent_pages;
+            }
+        }
         change.backup.emplace(std::move(*reserved));
     };
     const SequenceKVBundle* kv = sequence != nullptr ? (sequence->kv ? &*sequence->kv : nullptr)
@@ -6563,6 +6659,8 @@ void ProgramImplCore::release_continuation_slot_strict(std::uint32_t index) noex
     try {
         if (!can_release_continuation_slot_strict(index)) { std::terminate(); }
     } catch (...) { std::terminate(); }
+    std::fprintf(stderr, "[REL2] program release continuation index=%u gen=%llu\n", index,
+                 static_cast<unsigned long long>(continuation_slots[index].generation));
     SequenceState& sequence = continuation_states[index];
     release_sequence_kv_strict(sequence);
     release_sequence_state_strict(sequence);
@@ -6607,6 +6705,7 @@ void ProgramImplCore::retire_continuation_slot(std::uint32_t index) noexcept {
     ContinuationSlot& slot = continuation_slots[index];
     slot.role              = ContinuationSlotRole::Free;
     if (++slot.generation == 0) { ++slot.generation; }
+    release_dead_shared_prefix_closures();
 }
 
 detail::PhysicalResources
@@ -6888,6 +6987,12 @@ bool ProgramImplCore::physical_peak_fits(detail::PhysicalResources peak) const n
                     limits.device.backend_kv_pages) &&
            fits_u32(occupied.host.state_slots, peak.host.state_slots, limits.host.state_slots) &&
            fits_size(occupied.host.kv_bytes, peak.host.kv_bytes, limits.host.kv_bytes);
+}
+
+bool ProgramImplCore::physical_peak_fits_trust_host_allocation(
+    detail::PhysicalResources peak) const noexcept {
+    peak.host.kv_bytes = 0;
+    return physical_peak_fits(peak);
 }
 
 StateImageHandle
@@ -7842,7 +7947,7 @@ runtime::ContextTransactionReserveStatus ProgramImplCore::reserve_active_capture
         (pressure_details == nullptr || pressure_details->planning_revision != resource_revision_ ||
          pressure_details->summary.prompt_tokens != assessment.frontier ||
          pressure_details->blocked_host_allocation_bytes != 0 ||
-         !physical_peak_fits(pressure_details->demand.physical_peak_additional))) {
+         !physical_peak_fits_trust_host_allocation(pressure_details->demand.physical_peak_additional))) {
         skip_capture(std::move(offer));
         return runtime::ContextTransactionReserveStatus::Aborted;
     }
@@ -9407,8 +9512,132 @@ ProgramImplCore::release_shared_prefix_state_strict(std::uint32_t index,
         shared    = SharedPrefixState{};
         slot.role = SharedPrefixSlotRole::Free;
         if (++slot.generation == 0) { ++slot.generation; }
-        if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+        if (host_kv_extents) {
+            const std::size_t freed = host_kv_extents->release_unreferenced();
+            if (freed != 0) {
+                std::fprintf(stderr, "[ORPHAN] freed=%zu bytes occ=%zu\n", freed,
+                             static_cast<std::size_t>(host_kv_extents->arena_occupied_bytes()));
+            }
+        }
         return removed;
+    } catch (...) { std::terminate(); }
+}
+
+void ProgramImplCore::release_dead_shared_prefix_closures() noexcept {
+    // A shared prefix is dead when no continuation (parked or active) references it and its
+    // pages are referenced only by other dead prefixes (a nested dead closure). Nested chains
+    // circularly pin each other against the all-or-nothing per-prefix can_release gate, so the
+    // whole dead closure is released together: confinement is verified first (every page's
+    // address references are exactly the references held by the dead set), then each confined
+    // prefix drops its own references via release_passive.
+    try {
+        if (has_context_transaction() || pending_transaction_) { return; }
+        std::vector<std::uint32_t> dead;
+        dead.reserve(shared_prefix_capacity);
+        for (std::uint32_t index = 0; index < shared_prefix_capacity; ++index) {
+            if (shared_prefix_slots[index].role != SharedPrefixSlotRole::Catalogued) { continue; }
+            SharedPrefixState& shared = shared_prefix_states[index];
+            if (shared.active_references != 0 || !shared.kv || !shared.identity) { continue; }
+            if (!state_store || !state_store->valid(shared.state)) { continue; }
+            if (!text_kv_addresses || !text_kv_addresses->valid(shared.kv->text)) { continue; }
+            if (shared.kv->backend &&
+                (!backend_kv_addresses || !backend_kv_addresses->valid(*shared.kv->backend))) {
+                continue;
+            }
+            bool referenced = false;
+            for (std::uint32_t c = 0; c < continuation_capacity; ++c) {
+                if (continuation_slots[c].role == ContinuationSlotRole::Free) { continue; }
+                const std::vector<std::uint32_t>& refs =
+                    continuation_states[c].shared_prefix_references;
+                if (std::find(refs.begin(), refs.end(), index) != refs.end()) {
+                    referenced = true;
+                    break;
+                }
+            }
+            if (referenced) { continue; }
+            dead.push_back(index);
+        }
+        if (dead.empty()) { return; }
+        std::vector<std::uint32_t> text_dead_refs(text_kv_pages->capacity(), 0);
+        std::vector<std::uint32_t> back_dead_refs(
+            backend_kv_pages ? backend_kv_pages->capacity() : 0, 0);
+        for (const std::uint32_t index : dead) {
+            const SharedPrefixState& shared = shared_prefix_states[index];
+            const std::uint32_t text_mapped =
+                text_kv_addresses->mapped_pages(shared.kv->text);
+            for (std::uint32_t off = 0; off < text_mapped; ++off) {
+                const LogicalKVPageHandle page =
+                    text_kv_addresses->logical_page(shared.kv->text, off);
+                ++text_dead_refs[page.index()];
+            }
+            if (shared.kv->backend) {
+                const std::uint32_t back_mapped =
+                    backend_kv_addresses->mapped_pages(*shared.kv->backend);
+                for (std::uint32_t off = 0; off < back_mapped; ++off) {
+                    const LogicalKVPageHandle page =
+                        backend_kv_addresses->logical_page(*shared.kv->backend, off);
+                    ++back_dead_refs[page.index()];
+                }
+            }
+        }
+        bool released_any = false;
+        for (const std::uint32_t index : dead) {
+            SharedPrefixState& shared = shared_prefix_states[index];
+            if (shared_prefix_slots[index].role != SharedPrefixSlotRole::Catalogued) { continue; }
+            bool confined = true;
+            const std::uint32_t text_mapped =
+                text_kv_addresses->mapped_pages(shared.kv->text);
+            for (std::uint32_t off = 0; off < text_mapped; ++off) {
+                const LogicalKVPageHandle page =
+                    text_kv_addresses->logical_page(shared.kv->text, off);
+                if (text_kv_pages->address_references(page) != text_dead_refs[page.index()]) {
+                    confined = false;
+                    break;
+                }
+            }
+            if (confined && shared.kv->backend) {
+                const std::uint32_t back_mapped =
+                    backend_kv_addresses->mapped_pages(*shared.kv->backend);
+                for (std::uint32_t off = 0; off < back_mapped; ++off) {
+                    const LogicalKVPageHandle page =
+                        backend_kv_addresses->logical_page(*shared.kv->backend, off);
+                    if (backend_kv_pages->address_references(page) !=
+                        back_dead_refs[page.index()]) {
+                        confined = false;
+                        break;
+                    }
+                }
+            }
+            if (!confined) { continue; }
+            const std::uint32_t state_references =
+                state_store->checkpoint_references(shared.state);
+            if (state_references == 0 ||
+                (state_references == 1 &&
+                 !state_store->can_release_after_checkpoint_references(shared.state, 1))) {
+                continue;
+            }
+            const bool last_state_reference = state_references == 1;
+            if (shared.kv->backend &&
+                !backend_kv_addresses->release_passive(*shared.kv->backend)) {
+                std::terminate();
+            }
+            if (!text_kv_addresses->release_passive(shared.kv->text)) { std::terminate(); }
+            state_store->release_checkpoint_reference(shared.state);
+            if (last_state_reference && !state_store->release(shared.state)) { std::terminate(); }
+            shared                              = SharedPrefixState{};
+            shared_prefix_slots[index].role     = SharedPrefixSlotRole::Free;
+            if (++shared_prefix_slots[index].generation == 0) {
+                ++shared_prefix_slots[index].generation;
+            }
+            released_any = true;
+        }
+        if (released_any && host_kv_extents) {
+            const std::size_t freed = host_kv_extents->release_unreferenced();
+            if (freed != 0) {
+                std::fprintf(stderr, "[CLOSURE] freed=%zu bytes occ=%zu\n", freed,
+                             static_cast<std::size_t>(host_kv_extents->arena_occupied_bytes()));
+            }
+        }
     } catch (...) { std::terminate(); }
 }
 
@@ -9762,7 +9991,13 @@ void ProgramImplCore::start_sequence(std::uint32_t lane, SequenceState& sequence
                 backend_kv_addresses->destructive_truncate_inactive(
                     *sequence.kv->backend, *transaction.backend_activation_frontier);
             }
-            if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+            if (host_kv_extents) {
+            const std::size_t freed = host_kv_extents->release_unreferenced();
+            if (freed != 0) {
+                std::fprintf(stderr, "[ORPHAN] freed=%zu bytes occ=%zu\n", freed,
+                             static_cast<std::size_t>(host_kv_extents->arena_occupied_bytes()));
+            }
+        }
         }
         if ((text_prefix_fork || backend_prefix_fork) && !transaction.prefix_forks_ready) {
             throw std::logic_error("materialization prefix forks are incomplete");
@@ -10926,7 +11161,13 @@ void ProgramImplCore::release_active_sequence_kv_strict(SequenceState& sequence)
     }
     if (!text_kv_addresses->release_after_deactivate(sequence.kv->text)) { std::terminate(); }
     sequence.kv.reset();
-    if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+    if (host_kv_extents) {
+        const std::size_t freed = host_kv_extents->release_unreferenced();
+        if (freed != 0) {
+            std::fprintf(stderr, "[ORPHAN] freed=%zu bytes occ=%zu\n", freed,
+                         static_cast<std::size_t>(host_kv_extents->arena_occupied_bytes()));
+        }
+    }
 }
 
 void ProgramImplCore::release_sequence_kv_strict(SequenceState& sequence) noexcept {
@@ -10942,7 +11183,13 @@ void ProgramImplCore::release_sequence_kv_strict(SequenceState& sequence) noexce
     }
     if (!text_kv_addresses->release(sequence.kv->text)) { std::terminate(); }
     sequence.kv.reset();
-    if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+    if (host_kv_extents) {
+        const std::size_t freed = host_kv_extents->release_unreferenced();
+        if (freed != 0) {
+            std::fprintf(stderr, "[ORPHAN] freed=%zu bytes occ=%zu\n", freed,
+                         static_cast<std::size_t>(host_kv_extents->arena_occupied_bytes()));
+        }
+    }
 }
 
 void ProgramImplCore::release_sequence_kv(SequenceState& sequence) noexcept {
@@ -10953,7 +11200,13 @@ void ProgramImplCore::release_sequence_kv(SequenceState& sequence) noexcept {
     }
     if (text_kv_addresses) { (void)text_kv_addresses->release(sequence.kv->text); }
     sequence.kv.reset();
-    if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
+    if (host_kv_extents) {
+        const std::size_t freed = host_kv_extents->release_unreferenced();
+        if (freed != 0) {
+            std::fprintf(stderr, "[ORPHAN] freed=%zu bytes occ=%zu\n", freed,
+                         static_cast<std::size_t>(host_kv_extents->arena_occupied_bytes()));
+        }
+    }
 }
 
 qwen3_6::PagedKVCacheView ProgramImplCore::text_kv_view(const SequenceState& sequence) const {

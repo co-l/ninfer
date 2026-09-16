@@ -1019,6 +1019,13 @@ private:
     owner_exclusive_resources(const SharedPrefixState& shared) const;
     [[nodiscard]] detail::PhysicalResources physical_occupancy() const noexcept;
     [[nodiscard]] bool physical_peak_fits(detail::PhysicalResources peak) const noexcept;
+    // Feasibility check for a plan whose Host allocation was already validated by the
+    // arena's fragmentation-aware prediction (blocked_host_allocation_bytes == 0). The
+    // byte-model Host projection is conservative and can exceed what the allocator
+    // actually accepted by a small margin, so it must not veto such a plan; the
+    // non-Host resources are still checked against the peak.
+    [[nodiscard]] bool physical_peak_fits_trust_host_allocation(
+        detail::PhysicalResources peak) const noexcept;
     [[nodiscard]] StateImageHandle
     selected_state(const SequenceState& sequence, ReusePath reuse,
                    std::optional<runtime::CheckpointRef> checkpoint) const;
@@ -1182,6 +1189,7 @@ private:
     [[nodiscard]] detail::PhysicalResources
     release_shared_prefix_state_strict(std::uint32_t index,
                                        SharedPrefixSlotRole expected_role) noexcept;
+    void release_dead_shared_prefix_closures() noexcept;
     [[nodiscard]] detail::PhysicalResources
     install_private_capture(SequenceState& sequence, const CaptureGroup& group,
                             StateImageHandle checkpoint,
@@ -1347,7 +1355,9 @@ struct PressurePlanningSessionImpl<NINFER_QWEN36_VARIANT> {
     [[nodiscard]] qwen3_6::PressureTargetHandle
     identity_target(runtime::PlanningCandidateId candidate) const;
     [[nodiscard]] qwen3_6::PressureTargetHandle
-    root_maximal_target(runtime::PlanningCandidateId root_candidate);
+    root_maximal_target(runtime::PlanningCandidateId root_candidate,
+                        std::span<const runtime::PlanningOwnerId> preferred_owner_ids,
+                        std::span<const std::uint32_t> preferred_owner_weights);
     [[nodiscard]] qwen3_6::PressureTargetHandle
     maximal_target(runtime::PlanningCandidateId candidate);
     [[nodiscard]] qwen3_6::PressureConstructionCursor
