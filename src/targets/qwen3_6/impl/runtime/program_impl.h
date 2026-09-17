@@ -6338,6 +6338,10 @@ ProgramImplCore::progress_materialization_transaction(runtime::CancellationFlagV
         }
         pressure_transition.timer_mask = 0;
         pressure_transition.phase      = PressureTransitionPhase::Committed;
+        // Pressure commits change the Host arena and victim residency. Concurrent
+        // in-flight plans dry-run against a stale snapshot and can over-credit the
+        // same releases; invalidate them so they re-plan against the committed state.
+        advance_resource_revision();
         if (cancellation.requested()) { transaction.cancel_pending = true; }
         if (transaction.cancel_pending) {
             abort_transaction();
