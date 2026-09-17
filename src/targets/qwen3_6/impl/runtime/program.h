@@ -441,6 +441,11 @@ struct SharedPrefixState {
     bool tail_hidden_valid         = false;
     runtime::PrefillWork rebuild_work;
     std::uint32_t active_references = 0;
+    // Monotonic shared-prefix hit epoch of the most recent publication or reuse. The
+    // dead-closure release sweep refuses to free a shared prefix hit within the recent
+    // activity window: an unreferenced-but-recently-used prefix may be about to be
+    // re-sent, so the planner (which orders by weight then recency) decides instead.
+    std::uint64_t last_hit_epoch = 0;
 };
 
 enum class SharedPrefixSlotRole : std::uint8_t {
@@ -767,6 +772,12 @@ private:
 
     std::optional<PendingTransaction> pending_transaction_;
     std::uint64_t next_transaction_id_ = 1;
+
+    // Monotonic epoch advanced on every shared-prefix publication and reuse. The dead
+    // closure sweep compares it against a shared prefix's last_hit_epoch to protect
+    // recently-used unreferenced prefixes from wholesale release.
+    std::uint64_t next_shared_hit_epoch_ = 1;
+    static constexpr std::uint64_t kSharedHitActivityWindow = 32;
 
     enum class PressureTransitionPhase : std::uint8_t {
         HostReleases,

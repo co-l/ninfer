@@ -8533,6 +8533,7 @@ ActiveCaptureResult ProgramImplCore::publish_active_capture(ActiveCaptureTransac
         shared.rebuild_work      = validated_rebuild_work(transaction.group.identity->rebuild_work,
                                                           transaction.group.frontier);
         shared.active_references = 1;
+        shared.last_hit_epoch    = next_shared_hit_epoch_++;
         sequence.shared_prefix_references.push_back(index);
         slot.role = SharedPrefixSlotRole::Catalogued;
         out.shared.emplace(SharedPrefixPublication{
@@ -9542,6 +9543,14 @@ void ProgramImplCore::release_dead_shared_prefix_closures() noexcept {
             if (shared_prefix_slots[index].role != SharedPrefixSlotRole::Catalogued) { continue; }
             SharedPrefixState& shared = shared_prefix_states[index];
             if (shared.active_references != 0 || !shared.kv || !shared.identity) { continue; }
+            // A shared prefix hit within the activity window is retained even when
+            // currently unreferenced: the sweep runs on every continuation retirement
+            // and must not pre-empt the planner's weight/recency decision for content a
+            // client may still re-send. The planner sheds it under real pressure instead.
+            if (shared.last_hit_epoch != 0 &&
+                next_shared_hit_epoch_ - shared.last_hit_epoch <= kSharedHitActivityWindow) {
+                continue;
+            }
             if (!state_store || !state_store->valid(shared.state)) { continue; }
             if (!text_kv_addresses || !text_kv_addresses->valid(shared.kv->text)) { continue; }
             if (shared.kv->backend &&
@@ -10139,6 +10148,7 @@ void ProgramImplCore::start_sequence(std::uint32_t lane, SequenceState& sequence
                     throw std::overflow_error("shared-prefix active reference overflow");
                 }
                 ++shared_source->active_references;
+                shared_source->last_hit_epoch = next_shared_hit_epoch_++;
                 sequence.shared_prefix_references.push_back(transaction.shared_source_index);
             }
             refresh_state_views(sequence);
