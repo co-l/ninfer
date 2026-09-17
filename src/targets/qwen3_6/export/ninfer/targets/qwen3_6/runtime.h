@@ -939,6 +939,8 @@ public:
     [[nodiscard]] std::vector<runtime::CheckpointRecoveryAlternativeWork>
     checkpoint_recovery_work(const SharedPrefixHandle<Variant>& owner,
                              runtime::CheckpointRef checkpoint) const;
+    [[nodiscard]] bool valid_continuation(const ContinuationHandle<Variant>& owner) const noexcept;
+    [[nodiscard]] bool valid_shared_prefix(const SharedPrefixHandle<Variant>& owner) const noexcept;
     [[nodiscard]] CapturePressurePlanningSession<Variant> begin_capture_pressure_planning(
         const CaptureAssessment& assessment,
         std::span<const ContinuationHandle<Variant>* const> private_owners,

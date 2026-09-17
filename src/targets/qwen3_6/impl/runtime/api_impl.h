@@ -502,6 +502,16 @@ Program<Variant>::checkpoint_recovery_work(const SharedPrefixHandle<Variant>& ow
 }
 
 template <>
+bool Program<Variant>::valid_continuation(const ContinuationHandle<Variant>& owner) const noexcept {
+    return impl_->valid_continuation(owner);
+}
+
+template <>
+bool Program<Variant>::valid_shared_prefix(const SharedPrefixHandle<Variant>& owner) const noexcept {
+    return impl_->valid_shared_prefix(owner);
+}
+
+template <>
 bool Program<Variant>::shared_capture_matches(const CaptureOffer<Variant>& offer,
                                               const SharedPrefixHandle<Variant>& shared) const {
     return impl_->shared_capture_matches(offer, shared);
