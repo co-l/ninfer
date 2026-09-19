@@ -10,8 +10,8 @@ set -euo pipefail
 . "$(cd -- "$(dirname -- "$0")" && pwd)/deploy-lib.sh"
 load_env
 
-BOX="${BOX:-gaming_pc}"
-REMOTE_DIR="${REMOTE_DIR:-/home/conrad/dev/nicefox-5090-prod}"
+BOX="${BOX:-inference-box}"
+REMOTE_DIR="${REMOTE_DIR:-/opt/ninfer}"
 IMAGE="${IMAGE:-localhost/ninfer:local}"
 CONTAINER_RUNTIME="${CONTAINER_RUNTIME:-podman}"
 CONTAINER_SUDO="${CONTAINER_SUDO-sudo}"
@@ -27,8 +27,8 @@ CONCURRENCY="${CONCURRENCY:-4}"
 MAX_PENDING_REQUESTS="${MAX_PENDING_REQUESTS:-16}"
 PENDING_TIMEOUT_MS="${PENDING_TIMEOUT_MS:-600000}"
 DEVICE_STATE_SLOTS="${DEVICE_STATE_SLOTS:-4}"
-HOST_STATE_SLOTS="${HOST_STATE_SLOTS:-96}"
-HOST_KV_MIB="${HOST_KV_MIB:-12288}"
+HOST_STATE_SLOTS="${HOST_STATE_SLOTS:-32}"
+HOST_KV_MIB="${HOST_KV_MIB:-16384}"
 MAX_PRIVATE_CONTINUATIONS="${MAX_PRIVATE_CONTINUATIONS:-128}"
 MAX_SHARED_PREFIXES="${MAX_SHARED_PREFIXES:-64}"
 KV_CAPACITY="${KV_CAPACITY:-460000}"
@@ -38,7 +38,7 @@ DRAFT_TOKENS="${DRAFT_TOKENS:-4}"
 LM_HEAD_DRAFT="${LM_HEAD_DRAFT:-1}"
 PRESERVE_THINKING="${PRESERVE_THINKING:-1}"
 VISION="${VISION:-1}"
-REQUEST_LOG="${REQUEST_LOG:-/logs/requests.jsonl}"
+REQUEST_LOG="${REQUEST_LOG:-}"
 EXTRA_MOUNTS="${EXTRA_MOUNTS:-}"
 SERVE_LOG="${SERVE_LOG:-$REMOTE_DIR/serve.log}"
 
@@ -82,7 +82,7 @@ run+=(--host-state-slots "$HOST_STATE_SLOTS")
 run+=(--host-kv-mib "$HOST_KV_MIB")
 run+=(--max-private-continuations "$MAX_PRIVATE_CONTINUATIONS")
 run+=(--max-shared-prefixes "$MAX_SHARED_PREFIXES")
-run+=(--request-log-jsonl "$REQUEST_LOG")
+[ -n "$REQUEST_LOG" ] && run+=(--request-log-jsonl "$REQUEST_LOG")
 run+=(--kv-dtype "$KV_DTYPE")
 run+=(--spec "$SPEC")
 run+=(--draft-tokens "$DRAFT_TOKENS")
