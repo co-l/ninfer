@@ -220,6 +220,7 @@ public:
         ContextTransactionStatus status = ContextTransactionStatus::Aborted;
         std::optional<PublishedActivation> activation;
         MaterializationDiagnostics diagnostics;
+        std::optional<ninfer::targets::qwen3_6::PreparedPromptData> replan_prompt;
     };
 
     enum class MaterializationReserveResult : std::uint8_t {
@@ -551,6 +552,64 @@ public:
         clear_catalog_entry(entry);
         saturating_increment(context_stats_.pressure_private_owners_evicted);
         return true;
+    }
+
+    // Host-tier reclamation: proactively evict the lowest-value dead retained
+    // continuations once host occupancy passes a high-water mark, so the host
+    // never creeps into the >95% fragmentation regime where the pressure
+    // planner's last resort destroys live sessions to place a demote. Dead only:
+    // live (weight-16) sessions and shared stable prefixes are never reclaimed
+    // here, and anything hit within the staleness window is protected so freshly
+    // hydrated retention content is never the first victim. Oldest dead weight is
+    // shed first (the prior-run backlog), reusing the single-eviction release
+    // path already proven on the capture path. Budgeted per call so the worker
+    // loop spreads the work across boundaries.
+    bool reclaim_dead_host_retained(Program& program) {
+        if (program.has_context_transaction()) { return false; }
+        const auto usage       = program.physical_usage();
+        const std::size_t host = program.host_kv_capacity_bytes();
+        if (host == 0) { return false; }
+        constexpr std::uint64_t kHostHighWaterPercent = 85;
+        if (usage.host_kv_bytes <= host * kHostHighWaterPercent / 100) { return false; }
+        constexpr std::uint64_t kReclaimStalenessWindow = 128;
+        constexpr std::uint32_t kReclaimBudget          = 4;
+        bool reclaimed                                  = false;
+        for (std::uint32_t step = 0; step < kReclaimBudget; ++step) {
+            std::optional<std::uint32_t> victim;
+            std::uint64_t best_weight = std::numeric_limits<std::uint64_t>::max();
+            std::uint64_t best_epoch  = 0;
+            for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
+                const CatalogEntry& entry = catalog_[slot];
+                if (entry.state != CatalogState::Catalogued || !entry.handle ||
+                    private_has_active_edge(slot) ||
+                    entry.retention == RetentionClass::SharedStable) {
+                    continue;
+                }
+                const std::uint64_t weight = effective_retention_weight(entry);
+                if (weight >= private_retention_weight(RetentionClass::LiveSession)) { continue; }
+                const std::uint64_t newest = newest_hit_epoch(entry);
+                if (newest != 0 && retention_epoch_ >= newest &&
+                    retention_epoch_ - newest <= kReclaimStalenessWindow) {
+                    continue;
+                }
+                if (!victim || weight < best_weight ||
+                    (weight == best_weight && newest < best_epoch)) {
+                    best_weight = weight;
+                    best_epoch  = newest;
+                    victim      = slot;
+                }
+            }
+            if (!victim) { break; }
+            CatalogEntry& entry = catalog_[*victim];
+            const typename Package::ReleaseResult result =
+                program.release_continuation(std::move(*entry.handle));
+            if (result.status != ConsumeStatus::Consumed) { break; }
+            erase_session_if_owner(entry.id);
+            clear_catalog_entry(entry);
+            saturating_increment(context_stats_.pressure_private_owners_evicted);
+            reclaimed = true;
+        }
+        return reclaimed;
     }
 
     [[nodiscard]] ActiveCaptureReserveResult
@@ -2303,8 +2362,9 @@ private:
         };
 
         std::optional<typename Planner::Result> planned =
-            planner_.plan(program, prompt, cost_model_, candidate_inputs, 0, build_pressure_inputs,
-                          logical_goal, final_schedule, planning_started, allowance);
+            planner_.plan(program, prompt, cost_model_, candidate_inputs, 0, retention_epoch_,
+                          build_pressure_inputs, logical_goal, final_schedule, planning_started,
+                          allowance);
         const auto selected_candidate =
             planned ? std::find_if(candidate_inputs.begin(), candidate_inputs.end(),
                                    [&](const typename Planner::CandidateInput& input) {
@@ -3139,7 +3199,10 @@ private:
             lanes_[record->destination.value] = LogicalLaneState::Free;
             transaction_.template emplace<std::monostate>();
             program.finalize_context_transaction();
-            return {.status = ContextTransactionStatus::Aborted};
+            return MaterializationOutcome{
+                .status        = ContextTransactionStatus::Aborted,
+                .replan_prompt = std::move(result.replan_prompt),
+            };
         }
 
         CatalogEntry& publication = catalog_[record->publication_slot];

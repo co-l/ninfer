@@ -171,8 +171,14 @@ PressurePlanningSession<Variant>::root_maximal_target(
 
 template <>
 PressureTargetHandle
-PressurePlanningSession<Variant>::maximal_target(runtime::PlanningCandidateId candidate) {
-    return impl_->maximal_target(candidate);
+PressurePlanningSession<Variant>::maximal_target(
+    runtime::PlanningCandidateId candidate,
+    std::span<const runtime::PlanningOwnerId> preferred_owner_ids,
+    std::span<const std::uint32_t> preferred_owner_weights,
+    std::span<const std::uint64_t> preferred_owner_epochs, bool shed_live,
+    std::uint64_t global_activity_epoch) {
+    return impl_->maximal_target(candidate, preferred_owner_ids, preferred_owner_weights,
+                                 preferred_owner_epochs, shed_live, global_activity_epoch);
 }
 
 template <>
@@ -212,10 +218,11 @@ std::optional<PressureTargetHandle> PressurePlanningSession<Variant>::determinis
     runtime::PlanningCandidateId candidate,
     std::span<const runtime::PlanningOwnerId> preferred_owner_ids,
     std::span<const std::uint32_t> preferred_owner_weights,
-    std::span<const std::uint64_t> preferred_owner_epochs) {
+    std::span<const std::uint64_t> preferred_owner_epochs,
+    std::uint64_t global_activity_epoch) {
     if (impl_ == nullptr) { throw std::logic_error("pressure planning session is empty"); }
     return impl_->deterministic_target(candidate, preferred_owner_ids, preferred_owner_weights,
-                                       preferred_owner_epochs);
+                                       preferred_owner_epochs, global_activity_epoch);
 }
 
 template <>
@@ -617,6 +624,11 @@ runtime::ProgramResourceRevision Program<Variant>::resource_revision() const noe
 template <>
 PhysicalUsageSnapshot Program<Variant>::physical_usage() const noexcept {
     return impl_->physical_usage();
+}
+
+template <>
+std::size_t Program<Variant>::host_kv_capacity_bytes() const noexcept {
+    return impl_->host_kv_capacity_bytes();
 }
 
 template <>

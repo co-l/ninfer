@@ -1519,6 +1519,23 @@ private:
                                 "aborted materialization retained an activation");
                         }
                         materializing_.reset();
+                        if (terminal.replan_prompt) {
+                            // The Host arena could not place this plan's demotes. Re-queue the
+                            // request with its prompt so it re-plans against the post-abort
+                            // arena (this transaction's committed evictions and swept dead
+                            // content are now free) instead of failing the request.
+                            request->prompt = ninfer::targets::qwen3_6::PreparedPromptAccess::adopt(
+                                std::make_unique<ninfer::targets::qwen3_6::PreparedPromptData>(
+                                    std::move(*terminal.replan_prompt)));
+                            request->model_state = EngineRequestState::Waiting;
+                            {
+                                std::lock_guard lock(queue_mutex_);
+                                pending_.push_back(request);
+                            }
+                            request_admission_check();
+                            publish_runtime_stats();
+                            return AdmissionProgress::ControlProgress;
+                        }
                         complete_detached_cancelled(request);
                         request_admission_check();
                         publish_runtime_stats();
@@ -1970,6 +1987,7 @@ private:
                 set_host_work_class(HostWorkClass::Control);
                 HostPhaseMeasurement boundary = begin_host_phase();
                 const bool have_pending       = expire_pending_requests();
+                (void)resources_.reclaim_dead_host_retained(*instance_.program);
                 (void)progress_context_transaction(have_pending);
                 (void)settle_terminal_requests(boundary);
                 const auto cancelled_at_boundary = snapshot_cancellations();
